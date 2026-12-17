@@ -11,6 +11,7 @@
 
 mod agg;
 mod artifact;
+mod availability;
 mod canonical;
 mod capture;
 pub(crate) mod components;
@@ -112,6 +113,10 @@ pub use artifact::{
     ReplayArtifactHostOffloadEvent, ReplayArtifactHostOffloadEventData,
     ReplayArtifactHostStoreBlockMapping, ReplayArtifactKvEvent, ReplayArtifactKvEventVisibility,
     ReplayArtifactOutput, ReplayArtifactRequest, ReplayArtifacts,
+};
+pub use availability::{
+    WorkerAvailabilityAction, WorkerAvailabilityEvent, WorkerAvailabilityStats, WorkerRecoveryMode,
+    WorkerRecoveryPolicy,
 };
 pub use canonical::{
     CANONICAL_RESULT_EXCLUSIONS, CANONICAL_SCHEMA_VERSION, CanonicalReplayCoverage,

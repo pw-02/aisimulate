@@ -3257,6 +3257,21 @@ impl WorkloadDriver {
         self.prompt_mode != PromptMode::Full || self.knows_preparation_request(request_uuid)
     }
 
+    /// Forget the output tokens a request emitted before its worker was
+    /// reclaimed: it runs again from its first output token.
+    pub(crate) fn on_request_restart(&mut self, request_uuid: Uuid) -> Result<()> {
+        if self.knows_preparation_request(request_uuid) {
+            bail!(
+                "a worker reclaim interrupted agentic preparation request {request_uuid}; \
+                 schedule reclaims after preparation ends"
+            );
+        }
+        if let Some(in_flight) = self.in_flight.get_mut(&request_uuid) {
+            in_flight.emitted_output_tokens = 0;
+        }
+        Ok(())
+    }
+
     pub fn on_output_token(&mut self, request_uuid: Uuid, token_id: u32) -> Result<()> {
         if !self.observes_output_token(request_uuid) {
             return Ok(());

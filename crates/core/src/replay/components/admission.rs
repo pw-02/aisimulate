@@ -744,6 +744,27 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
         }
     }
 
+    /// Discard the output a request produced before its worker was reclaimed,
+    /// so that the request can run again from its original prompt.
+    pub(crate) fn on_request_restart(&mut self, uuid: Uuid) -> Result<()> {
+        match &mut self.source {
+            AdmissionSource::Workload {
+                driver,
+                pending_agentic_runtime_feedback,
+            } => {
+                pending_agentic_runtime_feedback
+                    .output_tokens
+                    .retain(|feedback| feedback.request_uuid != uuid);
+                driver.on_request_restart(uuid)
+            }
+            AdmissionSource::External(_) => anyhow::bail!(
+                "restarting a request after a worker reclaim is not supported with an \
+                 external workload source"
+            ),
+            AdmissionSource::Requests(_) | AdmissionSource::GeneratedRequests(_) => Ok(()),
+        }
+    }
+
     fn is_agentic(&self) -> bool {
         matches!(&self.source, AdmissionSource::Workload { driver, .. } if driver.is_agentic())
     }

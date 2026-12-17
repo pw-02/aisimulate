@@ -40,6 +40,9 @@ pub struct G2DomainStats {
 pub struct ReplayReport {
     /// Opt-in all-phase native observation capture; independent of summary epochs.
     pub telemetry: Option<super::telemetry::ReplayTelemetryCapture>,
+    /// Fleet changes and their cost, present only for a run given a worker
+    /// availability trace.
+    pub worker_availability: Option<super::availability::WorkerAvailabilityStats>,
     pub kv_eviction_policy: crate::engine::KvEvictionPolicy,
     /// Versioned forecast contract, present only for a lookahead eviction policy.
     pub kv_eviction_assumption: Option<&'static str>,
@@ -496,6 +499,9 @@ impl Serialize for ReplayReport {
         let mut map = serializer.serialize_map(None)?;
         if let Some(telemetry) = &self.telemetry {
             map.serialize_entry("telemetry", telemetry)?;
+        }
+        if let Some(stats) = &self.worker_availability {
+            map.serialize_entry("worker_availability", stats)?;
         }
         map.serialize_entry("kv_eviction_policy", &self.kv_eviction_policy)?;
         if let Some(assumption) = self.kv_eviction_assumption {
@@ -1864,6 +1870,18 @@ impl TraceCollector {
         }
     }
 
+    /// Discard the output and placement of an execution a worker reclaim cut
+    /// short. Arrival time and identity stay, so latency spans every attempt.
+    pub(crate) fn on_full_request_restart(&mut self, uuid: Uuid) {
+        if let Some(stats) = self.requests.get_mut(&uuid) {
+            stats.token_timeline = TokenTimeline::default();
+            stats.ttft_milestones = TtftMilestoneTimes::default();
+            stats.reused_input_tokens = 0;
+            stats.decode_worker_idx = None;
+            stats.prefill_worker_idx = None;
+        }
+    }
+
     pub fn on_terminal(&mut self, uuid: Uuid, terminal_time_ms: f64, status: ReplayTerminalStatus) {
         let Self {
             completion_feedback,
@@ -2207,6 +2225,7 @@ impl TraceCollector {
         ReplayReport {
             telemetry: None,
             kv_eviction_policy: crate::engine::KvEvictionPolicy::Lru,
+            worker_availability: None,
             kv_eviction_assumption: None,
             committed_prefill_tokens: self.committed_prefill_tokens,
             g3_offload: self
