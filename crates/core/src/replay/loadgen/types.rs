@@ -640,7 +640,7 @@ pub struct ReadyTurn {
 /// prefill router queues the request and materializes tokens only when a
 /// worker admits it.
 #[doc(hidden)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ReplayRequestPayload {
     Materialized(DirectRequest),
     Deferred {

@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::artifact::{ReplayArtifactRequest, ReplayArtifactSink};
+use super::availability::{
+    WorkerAvailabilityAction, WorkerAvailabilityEvent, WorkerAvailabilityStats, WorkerRecoveryMode,
+    WorkerRecoveryPolicy,
+};
 pub(super) use super::components::ReplayMode;
 use super::core::{
     AdmissionSource as CoreAdmissionSource, EngineEventBatch, Placement, PlacementDecision,
@@ -42,7 +46,7 @@ use crate::replay::{ReplayCaptureOptions, ReplayRequestPool};
 use crate::replay::{ReplayTerminalStatus, TraceCollector};
 use anyhow::{Context, bail};
 use rustc_hash::FxHashMap;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 use uuid::Uuid;
 
 use std::sync::Arc;
@@ -51,8 +55,10 @@ use super::components::EncoderPool;
 use super::spec::EncoderSpec;
 use crate::engine::TimingModel;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct AggRuntimeStats {
+    pub(crate) availability: WorkerAvailabilityStats,
+    pub(crate) session_admission: Option<crate::replay::SessionAdmissionStats>,
     #[cfg(test)]
     semantic_drain_count: usize,
 }
@@ -79,6 +85,15 @@ where
     artifact_sink: Option<ReplayArtifactSink>,
     evidence: ReplayEvidenceCollector,
     events: BinaryHeap<SimulationEvent<Observation::Batch>>,
+    /// Fleet changes from a worker availability trace, in time order.
+    worker_events: VecDeque<WorkerAvailabilityEvent>,
+    /// KV tokens one worker contributes to the session admission budget.
+    session_kv_tokens_per_worker: Option<usize>,
+    recovery: WorkerRecoveryPolicy,
+    /// Each live request's prompt as it arrived, kept to restart it after a
+    /// reclaim. Filled only under [`WorkerRecoveryMode::Restart`].
+    restart_payloads: FxHashMap<Uuid, ReplayRequestPayload>,
+    restarts: FxHashMap<Uuid, usize>,
     placement: PlacementPolicyImpl,
     /// Optional per-worker tokenization between placement and the engine.
     tokenization: Option<TokenizationStage<TokenizingDispatch>>,
@@ -163,6 +178,11 @@ where
             artifact_sink: None,
             evidence: ReplayEvidenceCollector::default(),
             events: BinaryHeap::new(),
+            worker_events: VecDeque::new(),
+            session_kv_tokens_per_worker: None,
+            recovery: WorkerRecoveryPolicy::default(),
+            restart_payloads: FxHashMap::default(),
+            restarts: FxHashMap::default(),
             placement,
             tokenization: None,
             detokenization: None,
@@ -184,6 +204,39 @@ where
             profile_unsettled_requests: 0,
             encoder: None,
         })
+    }
+
+    /// Add and reclaim workers at the times an availability trace gives.
+    pub(crate) fn with_worker_availability(
+        mut self,
+        events: Vec<WorkerAvailabilityEvent>,
+        recovery: WorkerRecoveryPolicy,
+    ) -> Self {
+        self.worker_events = events.into();
+        self.recovery = recovery;
+        self
+    }
+
+    /// Hold session turns behind a KV budget of `kv_tokens_per_worker` times
+    /// the workers not draining.
+    pub(crate) fn with_session_admission(
+        mut self,
+        config: crate::replay::SessionAdmissionConfig,
+        kv_tokens_per_worker: usize,
+    ) -> anyhow::Result<Self> {
+        self.admission.enable_session_admission(config)?;
+        self.session_kv_tokens_per_worker = Some(kv_tokens_per_worker);
+        Ok(self)
+    }
+
+    /// Track the fleet's KV capacity for session admission.
+    fn update_session_kv_capacity(&mut self) -> bool {
+        let Some(per_worker) = self.session_kv_tokens_per_worker else {
+            return false;
+        };
+        let capacity = per_worker.saturating_mul(self.engine.non_draining_group_count());
+        self.admission
+            .set_session_kv_capacity(capacity, self.now_ms)
     }
 
     pub(crate) fn with_sla_thresholds(mut self, sla: crate::replay::SlaThresholds) -> Self {
@@ -449,6 +502,11 @@ where
         if matches!(self.admission.mode(), ReplayMode::Concurrency { .. }) {
             request.metadata_mut().arrival_timestamp_ms = Some(arrival_time_ms);
         }
+        if self.recovery.mode == WorkerRecoveryMode::Restart && !self.worker_events.is_empty() {
+            self.restart_payloads
+                .entry(uuid)
+                .or_insert_with(|| request.clone());
+        }
 
         let effects = self
             .placement
@@ -593,12 +651,17 @@ where
         };
         let next_internal_deadline_ms = choose_next_timestamp(
             choose_next_timestamp(
-                self.engine.next_internal_deadline_ms(),
-                self.engine.next_emission_ms(),
+                choose_next_timestamp(
+                    self.engine.next_internal_deadline_ms(),
+                    self.engine.next_emission_ms(),
+                ),
+                self.encoder
+                    .as_ref()
+                    .and_then(EncoderPool::next_deadline_ms),
             ),
-            self.encoder
-                .as_ref()
-                .and_then(EncoderPool::next_deadline_ms),
+            // A fleet change is semantic in both views. It cannot keep a
+            // finished workload alive: `is_done` does not look at it.
+            self.worker_events.front().map(|event| event.time_ms),
         );
         (
             choose_next_timestamp(
@@ -676,6 +739,8 @@ where
                 }
                 _ => self.collector.on_terminal(signal.uuid, self.now_ms, status),
             }
+            self.restart_payloads.remove(&signal.uuid);
+            self.restarts.remove(&signal.uuid);
             let placements = self.placement.request_terminal(signal.uuid, self.now_ms)?;
             let removed_state = self.requests.remove(&signal.uuid).ok_or_else(|| {
                 anyhow::anyhow!("offline replay missing request state for {}", signal.uuid)
@@ -1227,6 +1292,254 @@ where
         Ok(changed)
     }
 
+    /// Apply the availability trace's fleet changes due now.
+    fn apply_worker_availability_events(&mut self) -> anyhow::Result<bool> {
+        let mut changed = false;
+        while self
+            .worker_events
+            .front()
+            .is_some_and(|event| event.time_ms <= self.now_ms)
+        {
+            let event = self
+                .worker_events
+                .pop_front()
+                .expect("a due availability event was just seen");
+            match event.change {
+                WorkerAvailabilityAction::Add { count } => {
+                    let target = self
+                        .engine
+                        .non_draining_group_count()
+                        .checked_add(count)
+                        .context("worker count overflow")?;
+                    self.apply_scaling_with_tick(target, None)?;
+                    self.stats.availability.added_workers += count;
+                }
+                WorkerAvailabilityAction::Reclaim { worker_ids } => {
+                    self.reclaim_workers(&worker_ids, "worker_reclaimed")?;
+                }
+                WorkerAvailabilityAction::ReclaimGracefully { worker_ids } => {
+                    self.reclaim_workers_gracefully(&worker_ids)?;
+                }
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Fail the reclaim before it changes anything if a worker is not live.
+    fn reclaim_topologies(&self, worker_ids: &[usize]) -> anyhow::Result<Vec<WorkerTopology>> {
+        let draining = self.engine.draining_group_ids();
+        worker_ids
+            .iter()
+            .map(|&worker_id| {
+                anyhow::ensure!(
+                    !draining.contains(&worker_id),
+                    "cannot reclaim worker {worker_id}: it is already draining"
+                );
+                self.engine
+                    .worker_topology(worker_id)
+                    .with_context(|| format!("cannot reclaim worker {worker_id}: it is not live"))
+            })
+            .collect()
+    }
+
+    /// Stop placing on these workers and let each leave once its in-flight
+    /// requests finish. A worker still starting leaves at once.
+    fn reclaim_workers_gracefully(&mut self, worker_ids: &[usize]) -> anyhow::Result<()> {
+        let topologies = self.reclaim_topologies(worker_ids)?;
+        let starting = self.engine.starting_group_ids();
+        let (cancelled, draining): (Vec<_>, Vec<_>) = topologies
+            .into_iter()
+            .partition(|topology| starting.contains(&topology.worker_id));
+        self.stats.availability.reclaim_events += 1;
+        self.stats.availability.reclaimed_workers += worker_ids.len();
+        self.collector.clear_static_worker_count();
+        if !cancelled.is_empty() {
+            let ids = cancelled
+                .iter()
+                .map(|topology| topology.worker_id)
+                .collect::<Vec<_>>();
+            let interrupted = self.engine.force_remove_workers(&ids)?;
+            anyhow::ensure!(
+                interrupted.is_empty(),
+                "a starting worker held running requests"
+            );
+            self.drop_worker_events(&ids);
+        }
+        let mut released = Vec::new();
+        for topology in &draining {
+            self.engine.mark_for_removal(topology.worker_id);
+            released.extend(
+                self.placement
+                    .worker_draining(topology.clone(), self.now_ms)?,
+            );
+        }
+        self.dispatch_placements(released)?;
+        let settled = self.placement.topology_settled(self.now_ms)?;
+        self.dispatch_placements(settled)?;
+        let transitions = cancelled
+            .iter()
+            .map(|topology| (topology.worker_id, true))
+            .chain(draining.iter().map(|topology| (topology.worker_id, false)))
+            .map(|(worker_id, cancelled)| WorkerLifecycleTransition {
+                worker_id,
+                transition: if cancelled {
+                    WorkerLifecycleTransitionKind::WorkerRemoved
+                } else {
+                    WorkerLifecycleTransitionKind::WorkerDraining
+                },
+                prior_state: Some(if cancelled { "starting" } else { "active" }),
+                state: if cancelled { "removed" } else { "draining" },
+                reason: Some("worker_reclaimed_gracefully"),
+                origin_operation_ordinal: None,
+            })
+            .collect();
+        self.record_reclaim_lifecycle("worker_reclaimed_gracefully", transitions);
+        Ok(())
+    }
+
+    /// Remove workers at once. Each request they ran restarts from its
+    /// original prompt or fails, as the recovery policy says.
+    fn reclaim_workers(
+        &mut self,
+        worker_ids: &[usize],
+        reason: &'static str,
+    ) -> anyhow::Result<()> {
+        let topologies = self.reclaim_topologies(worker_ids)?;
+        let starting = self.engine.starting_group_ids();
+        let mut released = Vec::new();
+        for topology in &topologies {
+            // Starting workers were never registered with placement.
+            if !starting.contains(&topology.worker_id) {
+                released.extend(
+                    self.placement
+                        .worker_draining(topology.clone(), self.now_ms)?,
+                );
+            }
+        }
+        let interrupted = self.engine.force_remove_workers(worker_ids)?;
+        self.drop_worker_events(worker_ids);
+        self.collector.clear_static_worker_count();
+        self.stats.availability.reclaim_events += 1;
+        self.stats.availability.reclaimed_workers += worker_ids.len();
+        self.stats.availability.interrupted_attempts += interrupted.len();
+
+        let can_restart = self.recovery.mode == WorkerRecoveryMode::Restart
+            && !self.engine.active_group_ids().is_empty();
+        let mut retry = Vec::new();
+        for uuid in interrupted {
+            self.requests
+                .remove(&uuid)
+                .with_context(|| format!("interrupted request {uuid} has no replay state"))?;
+            released.extend(self.placement.request_terminal(uuid, self.now_ms)?);
+            let restarts = self.restarts.get(&uuid).copied().unwrap_or(0);
+            if can_restart && restarts < self.recovery.max_restarts {
+                let payload = self.restart_payloads.get(&uuid).cloned().with_context(|| {
+                    format!("the prompt of interrupted request {uuid} was not kept")
+                })?;
+                self.restarts.insert(uuid, restarts + 1);
+                self.collector.on_full_request_restart(uuid);
+                self.admission.on_request_restart(uuid)?;
+                self.stats.availability.restarted_attempts += 1;
+                retry.push(payload);
+            } else {
+                self.fail_interrupted_request(uuid)?;
+            }
+        }
+        for topology in topologies {
+            if !starting.contains(&topology.worker_id) {
+                released.extend(self.placement.worker_removed(topology, self.now_ms)?);
+            }
+        }
+        self.dispatch_placements(released)?;
+        let settled = self.placement.topology_settled(self.now_ms)?;
+        self.dispatch_placements(settled)?;
+        let transitions = worker_ids
+            .iter()
+            .map(|&worker_id| WorkerLifecycleTransition {
+                worker_id,
+                transition: WorkerLifecycleTransitionKind::WorkerRemoved,
+                prior_state: Some(if starting.contains(&worker_id) {
+                    "starting"
+                } else {
+                    "active"
+                }),
+                state: "removed",
+                reason: Some(reason),
+                origin_operation_ordinal: None,
+            })
+            .collect();
+        self.record_reclaim_lifecycle(reason, transitions);
+        for payload in retry {
+            let arrival_time_ms = payload
+                .metadata()
+                .arrival_timestamp_ms
+                .unwrap_or(self.now_ms);
+            let session_id = payload
+                .metadata()
+                .replay_context
+                .as_ref()
+                .and_then(|context| context.session_id())
+                .map(str::to_owned);
+            // Already registered with the collector at its first arrival.
+            self.assign_request(
+                payload,
+                arrival_time_ms,
+                Metadata::from_hashes(None),
+                session_id,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// End a request a reclaim interrupted and will not restart.
+    fn fail_interrupted_request(&mut self, uuid: Uuid) -> anyhow::Result<()> {
+        self.restart_payloads.remove(&uuid);
+        self.restarts.remove(&uuid);
+        self.stats.availability.permanently_failed_requests += 1;
+        self.collector
+            .on_terminal(uuid, self.now_ms, ReplayTerminalStatus::Failed);
+        self.admission
+            .defer_terminal(uuid, self.now_ms, ReplayTerminalStatus::Failed)?;
+        if !self.admission.knows_preparation_request(uuid) {
+            self.progress.inc_completed();
+        }
+        Ok(())
+    }
+
+    /// Forget the scheduled events of workers that no longer exist.
+    fn drop_worker_events(&mut self, worker_ids: &[usize]) {
+        use super::events::SimulationEventKind;
+        let gone = worker_ids.iter().copied().collect::<BTreeSet<_>>();
+        self.events.retain(|event| match &event.kind {
+            SimulationEventKind::EnginePassCompletion(pass) => !gone.contains(&pass.worker_id),
+            SimulationEventKind::WorkerReady { worker_id, .. } => !gone.contains(worker_id),
+            _ => true,
+        });
+    }
+
+    fn record_reclaim_lifecycle(
+        &mut self,
+        operation: &'static str,
+        transitions: Vec<WorkerLifecycleTransition>,
+    ) {
+        if !self.evidence.options().capture_lifecycle_evidence {
+            return;
+        }
+        let state = self.lifecycle_state();
+        self.evidence.record_lifecycle_operation(
+            self.now_ms,
+            WorkerPool::Agg,
+            operation,
+            None,
+            None,
+            transitions,
+            state,
+            Vec::new(),
+        );
+    }
+
     /// Repeatedly process all work that becomes possible without advancing logical time.
     fn drain_current_timestamp(&mut self) -> anyhow::Result<()> {
         // Empty source wakeups must not start engine work between native events.
@@ -1248,7 +1561,10 @@ where
         }
         let mut consecutive_internal_steps = 0usize;
         loop {
-            let mut changed = false;
+            // Fleet changes come first, so that nothing is placed at this
+            // timestamp on a worker that is reclaimed at it.
+            let mut changed = self.apply_worker_availability_events()?;
+            changed |= self.update_session_kv_capacity();
             // Settle idle deadlines first: a completion below may release a
             // queued placement and submit it to that same idle worker.
             changed |= self.settle_internal_work(&mut consecutive_internal_steps)?;
@@ -2136,6 +2452,7 @@ where
         if let Some(identity) = self.admission.agentic_graph_identity() {
             self.collector.set_agentic_graph(identity);
         }
+        self.stats.session_admission = self.admission.session_admission_stats();
         self.collector.g3_offload = self.engine.g3_stats();
         self.collector.kvcr = self.engine.kvcr_stats();
         self.collector.g2_domains = self.engine.g2_domains();

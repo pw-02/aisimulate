@@ -11,6 +11,7 @@
 
 mod agg;
 mod artifact;
+mod availability;
 mod canonical;
 mod capture;
 pub(crate) mod components;
@@ -20,6 +21,7 @@ mod error;
 pub(crate) mod event;
 mod evidence;
 mod handoff;
+mod session_admission;
 pub(crate) mod events {
     pub(crate) use crate::replay::event::*;
 }
@@ -113,6 +115,10 @@ pub use artifact::{
     ReplayArtifactHostStoreBlockMapping, ReplayArtifactKvEvent, ReplayArtifactKvEventVisibility,
     ReplayArtifactOutput, ReplayArtifactRequest, ReplayArtifacts,
 };
+pub use availability::{
+    WorkerAvailabilityAction, WorkerAvailabilityEvent, WorkerAvailabilityStats, WorkerRecoveryMode,
+    WorkerRecoveryPolicy,
+};
 pub use canonical::{
     CANONICAL_RESULT_EXCLUSIONS, CANONICAL_SCHEMA_VERSION, CanonicalReplayCoverage,
     CanonicalReplayRecord, canonicalize_json,
@@ -178,6 +184,8 @@ pub use report::{
     TraceRequestCounts, TraceThroughputStats, TraceTrajectoryStats,
 };
 pub use scaling::{NoScaling, ReplayScalingDecision, ReplayScalingPolicy, ReplayScalingSnapshot};
+pub(crate) use session_admission::SessionGate;
+pub use session_admission::{SessionAdmissionConfig, SessionAdmissionStats, SessionReserve};
 pub use traffic::{BuiltTraffic, TrafficBuildOptions, TrafficSpec, build_traffic};
 #[cfg(test)]
 mod snapshot_tests;

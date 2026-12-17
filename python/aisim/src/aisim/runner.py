@@ -971,6 +971,9 @@ def _materialize_engine_execution_spec(
     placement_config: dict[str, JSONValue] | None = {
         name: raw_placement[name] for name in placement_fields if raw_placement.get(name) is not None
     } or None
+    session_admission = raw_engine_args.get("session_admission") if deployment_mode != "disagg" else None
+    if session_admission is not None and spec.workload.get("source_type") == "synthetic":
+        raise ValueError("scheduler.session_admission requires multi-turn session traffic")
     if deployment_mode == "disagg" and bool(raw_prefill.get("session_affinity")) != bool(
         raw_decode.get("session_affinity")
     ):
@@ -1023,7 +1026,12 @@ def _materialize_engine_execution_spec(
             # Dynamo may contain standard or agentic requests; native validates the loaded kind.
             if execution_model is not None:
                 traffic["execution_model"] = execution_model
-        return {"spec": execution_spec, "traffic": traffic}
+        payload: dict[str, JSONValue] = {"spec": execution_spec, "traffic": traffic}
+        if session_admission is not None:
+            payload["session_admission"] = session_admission
+        return payload
+    if session_admission is not None:
+        raise ValueError("scheduler.session_admission requires multi-turn session traffic")
     return execution_spec
 
 
@@ -1590,6 +1598,7 @@ def _materialize_engine_role(
             f"{role} load_balance_method={load_balance_method!r} applies only to the aggregated and decode roles"
         )
     session_affinity = role_config.pop("session_affinity", False)
+    role_config.pop("session_admission", None)
     if not isinstance(session_affinity, bool):
         raise ValueError(f"{role} session_affinity must be a boolean, got {session_affinity!r}")
     model = role_config.pop("aic_model_path", None)

@@ -429,6 +429,34 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
         self.mode
     }
 
+    /// Gate a sequential session workload behind a KV budget.
+    pub(crate) fn enable_session_admission(
+        &mut self,
+        config: crate::replay::SessionAdmissionConfig,
+    ) -> Result<()> {
+        match &mut self.source {
+            AdmissionSource::Workload { driver, .. } => driver.enable_session_admission(config),
+            _ => anyhow::bail!("session admission requires a session workload"),
+        }
+    }
+
+    /// Returns whether held sessions became ready.
+    pub(crate) fn set_session_kv_capacity(&mut self, tokens: usize, now_ms: f64) -> bool {
+        match &mut self.source {
+            AdmissionSource::Workload { driver, .. } => {
+                driver.set_session_kv_capacity(tokens, now_ms)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn session_admission_stats(&self) -> Option<crate::replay::SessionAdmissionStats> {
+        match &self.source {
+            AdmissionSource::Workload { driver, .. } => driver.session_admission_stats(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_external(&self) -> bool {
         matches!(self.source, AdmissionSource::External(_))
     }
@@ -740,6 +768,27 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
         match &mut self.source {
             AdmissionSource::Workload { driver, .. } => driver.on_output_token(uuid, token_id),
             AdmissionSource::External(source) => source.on_output_token(uuid, token_id, now_ms),
+            AdmissionSource::Requests(_) | AdmissionSource::GeneratedRequests(_) => Ok(()),
+        }
+    }
+
+    /// Discard the output a request produced before its worker was reclaimed,
+    /// so that the request can run again from its original prompt.
+    pub(crate) fn on_request_restart(&mut self, uuid: Uuid) -> Result<()> {
+        match &mut self.source {
+            AdmissionSource::Workload {
+                driver,
+                pending_agentic_runtime_feedback,
+            } => {
+                pending_agentic_runtime_feedback
+                    .output_tokens
+                    .retain(|feedback| feedback.request_uuid != uuid);
+                driver.on_request_restart(uuid)
+            }
+            AdmissionSource::External(_) => anyhow::bail!(
+                "restarting a request after a worker reclaim is not supported with an \
+                 external workload source"
+            ),
             AdmissionSource::Requests(_) | AdmissionSource::GeneratedRequests(_) => Ok(()),
         }
     }

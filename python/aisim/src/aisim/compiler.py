@@ -1502,6 +1502,12 @@ def _worker_engine_args(
     if worker.scheduler.session_affinity:
         # Replay-only: the runner moves it to the placement of the role's pool.
         payload["session_affinity"] = True
+    session_admission = getattr(worker.scheduler, "session_admission", None)
+    if session_admission is not None:
+        if role != "aggregated":
+            raise ValueError("workers.<role>.scheduler.session_admission is supported only for aggregated workers")
+        # Replay-only: the runner moves it to the execution payload.
+        payload["session_admission"] = session_admission.model_dump(mode="json")
     if backend == "sglang":
         if worker.scheduler.scheduler_select_time_ms:
             payload.setdefault("sglang", {})["scheduler_select_time_ms"] = worker.scheduler.scheduler_select_time_ms

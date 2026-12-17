@@ -24,6 +24,9 @@ use crate::replay::agg::AggRuntimeImpl;
 use crate::replay::artifact::{
     ReplayArtifactKvEventVisibility, ReplayArtifactSink, ReplayArtifacts,
 };
+use crate::replay::availability::{
+    WorkerAvailabilityEvent, WorkerRecoveryPolicy, validate_events as validate_availability_events,
+};
 use crate::replay::components::{
     AdmissionQueue, DEFAULT_MAX_SOURCE_STEPS_PER_INSTANT, DetokenizationLatency,
     DetokenizationStage, DpRankLimits, ExtraCpuOverhead, NoReplayMetadata, ReplayAdmissionMetadata,
@@ -385,6 +388,10 @@ pub struct Replayer<C = RoundRobinComposition> {
     detokenization: Option<DetokenizationLatency>,
     max_source_steps_per_instant: NonZeroU32,
     wall_clock: bool,
+    /// Set by [`Self::with_worker_availability`], even for an empty trace,
+    /// so that a baseline run reports zero counters.
+    worker_availability: Option<(Vec<WorkerAvailabilityEvent>, WorkerRecoveryPolicy)>,
+    session_admission: Option<crate::replay::SessionAdmissionConfig>,
 }
 
 impl Replayer<RoundRobinComposition> {
@@ -439,6 +446,8 @@ impl<C: ReplayComposition> Replayer<C> {
             detokenization: None,
             max_source_steps_per_instant: DEFAULT_MAX_SOURCE_STEPS_PER_INSTANT,
             wall_clock: false,
+            worker_availability: None,
+            session_admission: None,
         })
     }
 
@@ -449,6 +458,45 @@ impl<C: ReplayComposition> Replayer<C> {
         self.wall_clock = true;
         self.factory.set_wall_clock();
         self
+    }
+
+    /// Add and reclaim aggregated workers at the times `events` gives, as a
+    /// batch scheduler lends idle nodes and takes them back. `recovery` says
+    /// what happens to the requests a reclaim interrupts. Worker IDs are the
+    /// replay's own: the initial workers are `0..initial_workers`, and each
+    /// added worker takes the next unused ID.
+    ///
+    /// The report then carries `worker_availability` counters, zero for an
+    /// empty trace. Only aggregated replay without scaling, encoders, CPU
+    /// stages, wall-clock pacing or KV tiers shared between workers is
+    /// supported.
+    pub fn with_worker_availability(
+        mut self,
+        events: Vec<WorkerAvailabilityEvent>,
+        recovery: WorkerRecoveryPolicy,
+    ) -> ReplayResult<Self> {
+        validate_availability_events(&events)
+            .map_err(|error| ReplayError::InvalidSpec(format!("{error:#}")))?;
+        self.worker_availability = Some((events, recovery));
+        Ok(self)
+    }
+
+    /// Admit each session of a multi-turn workload only when its estimated
+    /// KV need fits in the fleet's KV capacity next to the sessions already
+    /// admitted, and park sessions whose next turn no longer fits. See
+    /// [`crate::replay::SessionAdmissionConfig`]. Aggregated replay of
+    /// sequential sessions (synthetic sessions and session traces) only.
+    ///
+    /// The report then carries `session_admission` counters.
+    pub fn with_session_admission(
+        mut self,
+        config: crate::replay::SessionAdmissionConfig,
+    ) -> ReplayResult<Self> {
+        config
+            .validate()
+            .map_err(|error| ReplayError::InvalidSpec(format!("{error:#}")))?;
+        self.session_admission = Some(config);
+        Ok(self)
     }
 
     /// Override the serializable request list with an already-lowered,
@@ -660,6 +708,50 @@ impl<C: ReplayComposition> Replayer<C> {
         Ok(())
     }
 
+    /// A reclaim removes workers mid-pass. Refuse what cannot let a worker go
+    /// that way or what changes the fleet by other means.
+    fn refuse_with_worker_availability(
+        &self,
+        engine_config: &ReplayEngineConfig,
+        scaling: bool,
+        tokenization: bool,
+        detokenization: bool,
+        encoder: bool,
+    ) -> ReplayResult<()> {
+        let refuse = |what: &str| {
+            Err(ReplayError::InvalidSpec(format!(
+                "a worker availability trace cannot be combined with {what}"
+            )))
+        };
+        if !matches!(self.spec.topology, ReplayTopology::Aggregated { .. }) {
+            return refuse("disaggregated topology");
+        }
+        if scaling || self.spec.adapters.scaling.provider != "none" {
+            return refuse("worker scaling");
+        }
+        if tokenization || detokenization || encoder {
+            return refuse("tokenization, detokenization or an encoder pool");
+        }
+        if self.wall_clock {
+            return refuse("wall-clock pacing");
+        }
+        if engine_config.kv_eviction_policy == KvEvictionPolicy::Belady {
+            return refuse("belady eviction");
+        }
+        let rank = &engine_config.rank;
+        if rank.g3_offload.is_some() || rank.kvcr.is_some() || rank.kv_connector.is_some() {
+            return refuse("g3_offload, kvcr or a KV connector");
+        }
+        if rank
+            .native_host_offload
+            .as_ref()
+            .is_some_and(|host| host.scope == crate::engine::G2Scope::ClusterShared)
+        {
+            return refuse("a cluster-shared host_offload pool");
+        }
+        Ok(())
+    }
+
     fn run_inner(
         mut self,
         artifact_sink: Option<ReplayArtifactSink>,
@@ -771,6 +863,29 @@ impl<C: ReplayComposition> Replayer<C> {
             ));
         }
 
+        let worker_availability = self.worker_availability.take();
+        if worker_availability
+            .as_ref()
+            .is_some_and(|(events, _)| !events.is_empty())
+        {
+            self.refuse_with_worker_availability(
+                &engine_config,
+                scaling.is_some(),
+                tokenization.is_some(),
+                detokenization.is_some(),
+                encoder.is_some(),
+            )?;
+        }
+        let mut availability_stats = None;
+        let mut session_admission_stats = None;
+        let session_admission = self.session_admission.take();
+        if session_admission.is_some()
+            && !matches!(self.spec.topology, ReplayTopology::Aggregated { .. })
+        {
+            return Err(ReplayError::InvalidSpec(
+                "session admission supports aggregated topology only".to_string(),
+            ));
+        }
         let collector = match &self.spec.topology {
             ReplayTopology::Aggregated { workers } => {
                 let mut role_factory = self.factory.role_factory(
@@ -782,6 +897,7 @@ impl<C: ReplayComposition> Replayer<C> {
                 if let Some(oracle) = belady_oracle {
                     role_factory = role_factory.with_belady_oracle(oracle);
                 }
+                let worker_dp_size = role_factory.dp_size();
                 let startup_time_ms = positive_delay(workers.startup_delay_ms);
                 if artifact_sink.is_some()
                     && (workers.initial_workers != 1
@@ -831,6 +947,21 @@ impl<C: ReplayComposition> Replayer<C> {
                 .with_tokenization(tokenization)
                 .with_detokenization(detokenization)
                 .with_wall_clock(self.wall_clock);
+                if let Some(config) = session_admission {
+                    // One worker's KV: blocks × block size on every attention-DP rank.
+                    let rank = &engine_config.rank;
+                    let per_worker = rank
+                        .num_gpu_blocks
+                        .saturating_mul(rank.block_size)
+                        .saturating_mul(worker_dp_size.max(1) as usize);
+                    runtime = runtime
+                        .with_session_admission(config, per_worker)
+                        .map_err(|error| ReplayError::InvalidSpec(format!("{error:#}")))?;
+                }
+                let availability_enabled = worker_availability.is_some();
+                if let Some((events, recovery)) = worker_availability {
+                    runtime = runtime.with_worker_availability(events, recovery);
+                }
                 if let Some(sink) = artifact_sink {
                     runtime = runtime.with_artifact_sink(sink);
                 }
@@ -848,7 +979,12 @@ impl<C: ReplayComposition> Replayer<C> {
                         Box::new(TelemetryObserverBoundary(observer)),
                     );
                 }
-                runtime.run().map_err(runtime_error)?.0
+                let (collector, stats) = runtime.run().map_err(runtime_error)?;
+                if availability_enabled {
+                    availability_stats = Some(stats.availability);
+                }
+                session_admission_stats = stats.session_admission;
+                collector
             }
             ReplayTopology::Disaggregated {
                 prefill,
@@ -937,6 +1073,8 @@ impl<C: ReplayComposition> Replayer<C> {
         if let Some(capture) = telemetry_capture {
             report.telemetry = Some(capture.finish(&mut report, retain_per_request));
         }
+        report.worker_availability = availability_stats;
+        report.session_admission = session_admission_stats;
         report.kv_eviction_policy = engine_config.kv_eviction_policy;
         report.kv_eviction_assumption = (engine_config.kv_eviction_policy
             == KvEvictionPolicy::Belady)
@@ -1593,6 +1731,497 @@ mod generated_replay_tests {
         .unwrap()
         .into_json_line()
         .unwrap()
+    }
+
+    mod session_admission {
+        use super::*;
+        use crate::replay::{
+            ReplayTerminalStatus, SessionAdmissionConfig, SessionReserve, TrafficBuildOptions,
+            TrafficSpec, WorkerAvailabilityAction, WorkerAvailabilityEvent, WorkerRecoveryMode,
+            WorkerRecoveryPolicy, build_traffic,
+        };
+
+        const BLOCK: usize = 16;
+
+        /// Twelve sessions of four turns, 64 new input and 16 output tokens
+        /// per turn, arriving 10 ms apart on two workers with 64 KV blocks
+        /// (1,024 tokens) each. A session reaches 320 tokens, so the fleet
+        /// holds six sessions at their peak.
+        fn replay(
+            admission: Option<SessionAdmissionConfig>,
+            events: Vec<WorkerAvailabilityEvent>,
+        ) -> ReplayResult<ReplayReport> {
+            let traffic: TrafficSpec = serde_json::from_value(serde_json::json!({
+                "source_type": "synthetic-session",
+                "load_type": "constant_rate",
+                "request_rate": 100.0,
+                "isl": 64,
+                "osl": 16,
+                "request_count": 12,
+                "turns_per_session": 4,
+                "inter_turn_delay_ms": 5.0,
+            }))
+            .unwrap();
+            let built = build_traffic(traffic, &TrafficBuildOptions::new(BLOCK)).unwrap();
+            let mut rank = EngineConfig::for_backend(Backend::Vllm);
+            rank.block_size = BLOCK;
+            rank.num_gpu_blocks = 64;
+            rank.max_num_seqs = 8;
+            rank.max_num_batched_tokens = 512;
+            rank.enable_prefix_caching = true;
+            rank.timing_model = TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            };
+            let mut spec: ReplaySpec = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "topology": {"kind": "aggregated", "workers": {"initial_workers": 2, "startup_delay_ms": 0.0}},
+                "engine": serde_json::to_value(ReplayEngineConfig { rank, ..Default::default() }).unwrap(),
+                "adapters": {"placement": {"provider": "round_robin", "config": {"session_affinity": true}}},
+                "requests": [],
+            }))
+            .unwrap();
+            spec.max_in_flight = built.max_in_flight;
+            spec.record_per_request = true;
+            let mut replayer = Replayer::new(spec, ReplayEngineFactory::new())?
+                .with_runtime_input(built.input)
+                .with_worker_availability(
+                    events,
+                    WorkerRecoveryPolicy {
+                        mode: WorkerRecoveryMode::Restart,
+                        max_restarts: 3,
+                    },
+                )?;
+            if let Some(config) = admission {
+                replayer = replayer.with_session_admission(config)?;
+            }
+            replayer.run()
+        }
+
+        fn config(reserve: SessionReserve) -> SessionAdmissionConfig {
+            SessionAdmissionConfig {
+                kv_fraction: 1.0,
+                reserve,
+            }
+        }
+
+        fn completed(report: &ReplayReport) -> usize {
+            report
+                .per_request
+                .iter()
+                .filter(|record| record.terminal_status == ReplayTerminalStatus::Completed)
+                .count()
+        }
+
+        #[test]
+        fn without_admission_the_report_has_no_counters() {
+            let report = replay(None, Vec::new()).unwrap();
+            assert!(report.session_admission.is_none());
+            assert_eq!(completed(&report), 48);
+        }
+
+        #[test]
+        fn peak_admission_keeps_reservations_within_the_budget() {
+            let report = replay(Some(config(SessionReserve::Peak)), Vec::new()).unwrap();
+            assert_eq!(completed(&report), 48);
+            let stats = report.session_admission.unwrap();
+            assert_eq!(stats.admitted_sessions, 12);
+            assert_eq!(stats.max_budget_tokens, 2048);
+            assert!(stats.peak_reserved_tokens <= 2048, "{stats:?}");
+            assert!(stats.delayed_sessions > 0, "{stats:?}");
+            assert_eq!(stats.parks, 0);
+        }
+
+        #[test]
+        fn current_admission_parks_and_finishes_every_session() {
+            let tight = SessionAdmissionConfig {
+                kv_fraction: 0.4,
+                reserve: SessionReserve::Current,
+            };
+            let report = replay(Some(tight), Vec::new()).unwrap();
+            assert_eq!(completed(&report), 48);
+            let stats = report.session_admission.unwrap();
+            assert!(stats.parks > 0, "{stats:?}");
+            assert!(
+                stats.peak_reserved_tokens <= stats.max_budget_tokens,
+                "{stats:?}"
+            );
+        }
+
+        #[test]
+        fn a_held_turn_keeps_its_arrival_time() {
+            let report = replay(Some(config(SessionReserve::Peak)), Vec::new()).unwrap();
+            // Session arrivals are 10 ms apart; a delayed first turn reports
+            // its wait in its latency rather than moving its arrival.
+            let first = |session: &str| {
+                report
+                    .per_request
+                    .iter()
+                    .find(|r| r.session_id.as_deref() == Some(session) && r.turn_index == Some(0))
+                    .unwrap()
+                    .arrival_time_ms
+            };
+            assert_eq!(first("session_11"), 110.0);
+        }
+
+        #[test]
+        fn a_reclaim_shrinks_the_budget() {
+            let reclaim = vec![WorkerAvailabilityEvent {
+                time_ms: 20.0,
+                change: WorkerAvailabilityAction::Reclaim {
+                    worker_ids: vec![1],
+                },
+            }];
+            let report = replay(Some(config(SessionReserve::Peak)), reclaim).unwrap();
+            assert_eq!(completed(&report), 48);
+            let stats = report.session_admission.unwrap();
+            assert_eq!(
+                (stats.min_budget_tokens, stats.max_budget_tokens),
+                (1024, 2048)
+            );
+        }
+
+        #[test]
+        fn disaggregated_replay_is_refused() {
+            let input = spec(Backend::Vllm, true, 1, false);
+            let error = Replayer::new(input, ReplayEngineFactory::new())
+                .unwrap()
+                .with_session_admission(config(SessionReserve::Current))
+                .unwrap()
+                .run()
+                .unwrap_err();
+            assert!(error.to_string().contains("aggregated"), "{error}");
+        }
+    }
+
+    mod worker_availability {
+        use super::*;
+        use crate::replay::{
+            ReplayTerminalStatus, WorkerAvailabilityAction as Action,
+            WorkerAvailabilityEvent as Event, WorkerAvailabilityStats, WorkerRecoveryMode,
+            WorkerRecoveryPolicy,
+        };
+
+        fn event(time_ms: f64, change: Action) -> Event {
+            Event { time_ms, change }
+        }
+
+        /// Two workers; requests 0, 1 and 2 arrive at 0, 1 and 2 s and each
+        /// runs for a few 1 ms passes, so request 0 is mid-pass at 0.5 ms.
+        fn replay(
+            events: Vec<Event>,
+            recovery: WorkerRecoveryPolicy,
+        ) -> ReplayResult<ReplayReport> {
+            let mut input = spec(Backend::Vllm, false, 1, false);
+            input.max_in_flight = None;
+            Replayer::new(input, ReplayEngineFactory::new())?
+                .with_runtime_input(ReplayRuntimeInput::Requests((0..3).map(request).collect()))
+                .with_worker_availability(events, recovery)?
+                .run()
+        }
+
+        fn status_of(report: &ReplayReport, index: usize) -> ReplayTerminalStatus {
+            let uuid = Uuid::from_u128(index as u128 + 100).to_string();
+            report
+                .per_request
+                .iter()
+                .find(|record| record.uuid == uuid)
+                .unwrap_or_else(|| panic!("request {index} has no record"))
+                .terminal_status
+        }
+
+        fn restart(max_restarts: usize) -> WorkerRecoveryPolicy {
+            WorkerRecoveryPolicy {
+                mode: WorkerRecoveryMode::Restart,
+                max_restarts,
+            }
+        }
+
+        #[test]
+        fn an_empty_trace_reports_zero_counters_and_a_plain_run_none() {
+            let mut input = spec(Backend::Vllm, false, 1, false);
+            input.max_in_flight = None;
+            let plain = Replayer::new(input, ReplayEngineFactory::new())
+                .unwrap()
+                .with_runtime_input(ReplayRuntimeInput::Requests(VecDeque::from([request(0)])))
+                .run()
+                .unwrap();
+            assert!(plain.worker_availability.is_none());
+            let baseline = replay(Vec::new(), WorkerRecoveryPolicy::default()).unwrap();
+            assert_eq!(
+                baseline.worker_availability,
+                Some(WorkerAvailabilityStats::default())
+            );
+            assert_eq!(baseline.request_counts.completed_requests, 3);
+        }
+
+        #[test]
+        fn a_reclaim_without_recovery_fails_the_interrupted_request() {
+            let report = replay(
+                vec![event(
+                    0.5,
+                    Action::Reclaim {
+                        worker_ids: vec![0],
+                    },
+                )],
+                WorkerRecoveryPolicy::default(),
+            )
+            .unwrap();
+            let stats = report.worker_availability.unwrap();
+            assert_eq!(stats.reclaim_events, 1);
+            assert_eq!(stats.reclaimed_workers, 1);
+            assert_eq!(stats.interrupted_attempts, 1);
+            assert_eq!(stats.restarted_attempts, 0);
+            assert_eq!(stats.permanently_failed_requests, 1);
+            assert_eq!(status_of(&report, 0), ReplayTerminalStatus::Failed);
+            // The surviving worker serves the later arrivals.
+            assert_eq!(status_of(&report, 1), ReplayTerminalStatus::Completed);
+            assert_eq!(status_of(&report, 2), ReplayTerminalStatus::Completed);
+        }
+
+        #[test]
+        fn a_restarted_request_runs_again_from_its_prompt_on_a_survivor() {
+            let report = replay(
+                vec![event(
+                    0.5,
+                    Action::Reclaim {
+                        worker_ids: vec![0],
+                    },
+                )],
+                restart(1),
+            )
+            .unwrap();
+            let stats = report.worker_availability.unwrap();
+            assert_eq!(stats.interrupted_attempts, 1);
+            assert_eq!(stats.restarted_attempts, 1);
+            assert_eq!(stats.permanently_failed_requests, 0);
+            let uuid = Uuid::from_u128(100).to_string();
+            let record = report
+                .per_request
+                .iter()
+                .find(|record| record.uuid == uuid)
+                .unwrap();
+            assert_eq!(record.terminal_status, ReplayTerminalStatus::Completed);
+            // Arrival is kept, the partial output is not, and the second
+            // attempt ran on worker 1.
+            assert_eq!(record.arrival_time_ms, 0.0);
+            assert_eq!(record.output_length, 3);
+            assert_eq!(record.decode_worker_idx, Some(1));
+            assert!(record.first_token_ms.unwrap() >= 0.5);
+        }
+
+        #[test]
+        fn restarts_stop_at_the_limit() {
+            let report = replay(
+                vec![
+                    event(
+                        0.5,
+                        Action::Reclaim {
+                            worker_ids: vec![0],
+                        },
+                    ),
+                    event(0.5, Action::Add { count: 1 }),
+                    event(
+                        0.7,
+                        Action::Reclaim {
+                            worker_ids: vec![1],
+                        },
+                    ),
+                ],
+                restart(1),
+            )
+            .unwrap();
+            let stats = report.worker_availability.unwrap();
+            assert_eq!(stats.added_workers, 1);
+            assert_eq!(stats.interrupted_attempts, 2);
+            assert_eq!(stats.restarted_attempts, 1);
+            assert_eq!(stats.permanently_failed_requests, 1);
+            assert_eq!(status_of(&report, 0), ReplayTerminalStatus::Failed);
+            // The added worker (ID 2) serves the rest.
+            assert_eq!(status_of(&report, 1), ReplayTerminalStatus::Completed);
+            assert_eq!(status_of(&report, 2), ReplayTerminalStatus::Completed);
+        }
+
+        #[test]
+        fn a_graceful_reclaim_lets_running_work_finish() {
+            let report = replay(
+                vec![event(
+                    0.5,
+                    Action::ReclaimGracefully {
+                        worker_ids: vec![0],
+                    },
+                )],
+                WorkerRecoveryPolicy::default(),
+            )
+            .unwrap();
+            let stats = report.worker_availability.unwrap();
+            assert_eq!(stats.reclaimed_workers, 1);
+            assert_eq!(stats.interrupted_attempts, 0);
+            assert_eq!(report.request_counts.completed_requests, 3);
+            for index in 0..3 {
+                assert_eq!(status_of(&report, index), ReplayTerminalStatus::Completed);
+            }
+        }
+
+        #[test]
+        fn added_workers_take_the_next_ids_and_can_be_reclaimed() {
+            let report = replay(
+                vec![
+                    event(0.0, Action::Add { count: 2 }),
+                    event(
+                        1500.0,
+                        Action::Reclaim {
+                            worker_ids: vec![2, 3],
+                        },
+                    ),
+                ],
+                WorkerRecoveryPolicy::default(),
+            )
+            .unwrap();
+            let stats = report.worker_availability.unwrap();
+            assert_eq!(stats.added_workers, 2);
+            assert_eq!(stats.reclaimed_workers, 2);
+            assert_eq!(report.request_counts.completed_requests, 3);
+        }
+
+        #[test]
+        fn a_worker_reclaimed_while_starting_never_serves() {
+            let mut input = spec(Backend::Vllm, false, 1, false);
+            input.max_in_flight = None;
+            input.topology = ReplayTopology::Aggregated {
+                workers: WorkerPoolSpec {
+                    initial_workers: 1,
+                    startup_delay_ms: 5.0,
+                },
+            };
+            let report = Replayer::new(input, ReplayEngineFactory::new())
+                .unwrap()
+                .with_runtime_input(ReplayRuntimeInput::Requests((0..3).map(request).collect()))
+                .with_worker_availability(
+                    vec![
+                        event(0.0, Action::Add { count: 1 }),
+                        event(
+                            1.0,
+                            Action::Reclaim {
+                                worker_ids: vec![1],
+                            },
+                        ),
+                    ],
+                    WorkerRecoveryPolicy::default(),
+                )
+                .unwrap()
+                .run()
+                .unwrap();
+            let stats = report.worker_availability.unwrap();
+            assert_eq!(stats.added_workers, 1);
+            assert_eq!(stats.reclaimed_workers, 1);
+            assert_eq!(stats.interrupted_attempts, 0);
+            assert_eq!(report.request_counts.completed_requests, 3);
+            assert!(
+                report
+                    .per_request
+                    .iter()
+                    .all(|record| record.decode_worker_idx == Some(0))
+            );
+        }
+
+        #[test]
+        fn future_fleet_changes_do_not_extend_a_finished_run() {
+            let report = replay(
+                vec![event(1.0e9, Action::Add { count: 1 })],
+                WorkerRecoveryPolicy::default(),
+            )
+            .unwrap();
+            assert!(report.throughput.duration_ms < 1.0e6);
+            assert_eq!(report.worker_availability.unwrap().added_workers, 0);
+        }
+
+        #[test]
+        fn reclaiming_an_unknown_or_draining_worker_fails() {
+            assert!(
+                replay(
+                    vec![event(
+                        0.5,
+                        Action::Reclaim {
+                            worker_ids: vec![7]
+                        }
+                    )],
+                    WorkerRecoveryPolicy::default(),
+                )
+                .is_err()
+            );
+            assert!(
+                replay(
+                    vec![
+                        event(
+                            0.5,
+                            Action::ReclaimGracefully {
+                                worker_ids: vec![0],
+                            }
+                        ),
+                        event(
+                            0.6,
+                            Action::Reclaim {
+                                worker_ids: vec![0]
+                            }
+                        ),
+                    ],
+                    WorkerRecoveryPolicy::default(),
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn unsupported_deployments_are_refused() {
+            let reclaim = || {
+                vec![event(
+                    0.5,
+                    Action::Reclaim {
+                        worker_ids: vec![0],
+                    },
+                )]
+            };
+            let mut disagg = spec(Backend::Vllm, true, 1, false);
+            disagg.max_in_flight = None;
+            let error = Replayer::new(disagg, ReplayEngineFactory::new())
+                .unwrap()
+                .with_runtime_input(ReplayRuntimeInput::Requests(VecDeque::from([request(0)])))
+                .with_worker_availability(reclaim(), WorkerRecoveryPolicy::default())
+                .unwrap()
+                .run()
+                .unwrap_err();
+            assert!(error.to_string().contains("disaggregated"), "{error}");
+
+            let mut input = spec(Backend::Vllm, false, 1, false);
+            input.max_in_flight = None;
+            let error = Replayer::new(input, ReplayEngineFactory::new())
+                .unwrap()
+                .with_runtime_input(ReplayRuntimeInput::Requests(VecDeque::from([request(0)])))
+                .with_tokenization(1, 1.0, 0.0)
+                .unwrap()
+                .with_worker_availability(reclaim(), WorkerRecoveryPolicy::default())
+                .unwrap()
+                .run()
+                .unwrap_err();
+            assert!(error.to_string().contains("tokenization"), "{error}");
+
+            assert!(
+                Replayer::new(
+                    spec(Backend::Vllm, false, 1, false),
+                    ReplayEngineFactory::new()
+                )
+                .unwrap()
+                .with_worker_availability(
+                    vec![
+                        event(2.0, Action::Add { count: 1 }),
+                        event(1.0, Action::Add { count: 1 })
+                    ],
+                    WorkerRecoveryPolicy::default(),
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

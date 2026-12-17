@@ -654,10 +654,16 @@ where
     }
 
     fn tombstone_worker(&mut self, worker_id: usize) -> Result<bool> {
+        self.tombstone_worker_with(worker_id, false)
+    }
+
+    /// Remove a worker. Without `force` the worker must be drained; with it,
+    /// its running requests and any pass in flight are dropped with it.
+    fn tombstone_worker_with(&mut self, worker_id: usize, force: bool) -> Result<bool> {
         let Some(worker) = self.workers.get(worker_id).and_then(Option::as_ref) else {
             return Ok(false);
         };
-        if !worker.engine.is_drained() || worker.pending_pass.is_some() {
+        if !force && (!worker.engine.is_drained() || worker.pending_pass.is_some()) {
             bail!("cannot remove non-drained generalized engine {worker_id}");
         }
         let worker_in_flight = worker.total_in_flight();
@@ -735,6 +741,47 @@ where
                 .context("worker owned an out-of-range scheduler during removal")? = None;
         }
         Ok(true)
+    }
+
+    /// Remove workers at once, without waiting for their running requests,
+    /// and return the IDs of the requests they were running.
+    ///
+    /// The pass each worker has in flight is dropped with its outputs, so the
+    /// caller must discard the workers' scheduled pass completions. Callers
+    /// must refuse deployments whose workers share I/O with other workers (G3,
+    /// KVCR, a cluster-shared host pool, KV connectors): their registries
+    /// refuse to let a worker with transfers in flight go.
+    pub(crate) fn force_remove_workers(&mut self, worker_ids: &[usize]) -> Result<Vec<Uuid>> {
+        let unique = worker_ids.iter().copied().collect::<BTreeSet<_>>();
+        ensure!(
+            unique.len() == worker_ids.len(),
+            "a worker is named twice in one forced removal"
+        );
+        let mut interrupted = BTreeSet::new();
+        for &worker_id in worker_ids {
+            let worker = self
+                .workers
+                .get(worker_id)
+                .and_then(Option::as_ref)
+                .with_context(|| format!("cannot remove unknown worker {worker_id}"))?;
+            for rank in &worker.in_flight_by_rank {
+                interrupted.extend(rank.iter().copied());
+            }
+        }
+        for &worker_id in worker_ids {
+            self.tombstone_worker_with(worker_id, true)?;
+            self.pending_removal.remove(&worker_id);
+            self.pending_startup.remove(&worker_id);
+            self.holding_workers.remove(&worker_id);
+            if let Some(bits) = self
+                .indexed_emission_bits
+                .get_mut(worker_id)
+                .and_then(Option::take)
+            {
+                self.pending_emissions.remove(&(bits, worker_id));
+            }
+        }
+        Ok(interrupted.into_iter().collect())
     }
 
     pub(crate) fn mark_for_removal(&mut self, worker_id: usize) {

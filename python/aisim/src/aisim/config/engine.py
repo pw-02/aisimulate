@@ -167,6 +167,22 @@ class PassLaunchConfig(StrictModel):
     eager_queue_fraction: Annotated[float, Field(strict=True, ge=0, lt=1, allow_inf_nan=False)]
 
 
+class SessionAdmissionPredictionConfig(StrictModel):
+    """Session-aware admission: admit a session only when its KV need fits the fleet's KV budget."""
+
+    kv_fraction: PositiveFloat = Field(
+        default=1.0,
+        description="Share of the fleet's KV capacity that admitted sessions may reserve; follows workers in and out.",
+    )
+    reserve: Literal["current", "peak"] = Field(
+        default="current",
+        description=(
+            "current: a session reserves its current context and parks between turns when its next turn does not "
+            "fit. peak: a session reserves its largest context at its first turn and never parks."
+        ),
+    )
+
+
 class SchedulerPredictionConfig(StrictModel):
     chunked_prefill_size: PositiveInt | None = None
     max_batched_tokens: PositiveInt = 8192
@@ -206,6 +222,13 @@ class SchedulerPredictionConfig(StrictModel):
         description=(
             "Keep each session on the worker and attention-DP rank of its first request. Disaggregated replay pins "
             "the prefill and decode pools separately and takes one value for both roles."
+        ),
+    )
+    session_admission: SessionAdmissionPredictionConfig | None = Field(
+        default=None,
+        description=(
+            "Aggregated workers with multi-turn session traffic only: admit a new session only when its estimated "
+            "KV need fits next to the sessions already admitted, counting sessions in tool waits or evicted."
         ),
     )
     launch: PassLaunchConfig | None = Field(

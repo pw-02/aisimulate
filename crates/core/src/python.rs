@@ -198,6 +198,9 @@ struct ConfiguredExecutionPayload {
     /// Pace the run by the wall clock (online execution).
     #[serde(default)]
     wall_clock: bool,
+    /// Session-aware admission for multi-turn sessions.
+    #[serde(default)]
+    session_admission: Option<crate::replay::SessionAdmissionConfig>,
 }
 
 fn default_telemetry_sample_interval_ms() -> f64 {
@@ -254,6 +257,7 @@ struct ServingPath {
     detokenization: Option<DetokenizationPayload>,
     /// Pace the run by the wall clock instead of virtual time.
     wall_clock: bool,
+    session_admission: Option<crate::replay::SessionAdmissionConfig>,
 }
 
 const AGENTIC_MODEL_PROJECTION_POLICY: &str = "project_to_configured_target";
@@ -3946,6 +3950,9 @@ fn run_with_input(
     if serving_path.wall_clock {
         replayer = replayer.with_wall_clock();
     }
+    if let Some(config) = serving_path.session_admission {
+        replayer = replayer.with_session_admission(config)?;
+    }
     if capture_artifacts {
         let (report, artifacts) =
             replayer.run_with_artifacts(ReplayArtifactKvEventVisibility::Native)?;
@@ -4545,6 +4552,7 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
                     extra_cpu_overhead,
                     detokenization,
                     wall_clock,
+                    session_admission,
                 }) => (
                     spec,
                     traffic.map(|t| *t),
@@ -4555,6 +4563,7 @@ fn execute_json(payload: &str, capture_artifacts: bool) -> Result<String> {
                         extra_cpu_overhead,
                         detokenization,
                         wall_clock,
+                        session_admission,
                     },
                     capture_telemetry.then_some(telemetry_sample_interval_ms),
                 ),

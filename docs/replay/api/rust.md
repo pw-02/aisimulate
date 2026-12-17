@@ -167,6 +167,43 @@ its offline run, on aggregated and disaggregated topologies. It is required
 for [`engine.kv_connector`](../engine/README.md#kv-connector), whose loads and
 saves take real time; without it the engine factory rejects a connector.
 
+`with_worker_availability(events, recovery)` adds and reclaims aggregated
+workers at fixed virtual times, as when a batch scheduler lends idle nodes and
+takes them back. Each `WorkerAvailabilityEvent` has a `time_ms` and one action:
+
+| Action | Effect |
+| --- | --- |
+| `add { count }` | Starts `count` workers, which obey the topology's `startup_delay_ms`. |
+| `reclaim { worker_ids }` | Removes the workers at once. The pass each has in flight is lost, and its requests are interrupted. |
+| `reclaim_gracefully { worker_ids }` | Stops placing on the workers and removes each once it drains. Running requests finish, so a worker can outlive its reclaim time. |
+
+Worker IDs are the replay's own: the initial workers are `0` to
+`initial_workers - 1`, and each added worker takes the next unused ID. A
+worker still starting leaves at once under either reclaim. Fleet changes run
+before any other work at their timestamp, and a change after the workload ends
+does not extend the run.
+
+`WorkerRecoveryPolicy` says what happens to an interrupted request. With mode
+`none` it ends as `failed`. With mode `restart` it runs again from its original
+prompt on a surviving worker, up to `max_restarts` times, keeping its arrival
+time and identity; its partial output is discarded, and an agentic turn's
+session continues. A restart drops custom placement metadata. The prompt runs
+cold, because the reclaimed worker's GPU and host KV went with it, and its
+session pin is cleared.
+
+The report gains `worker_availability` counters: added and reclaimed workers,
+reclaim events, interrupted attempts, restarts and failed requests. An empty
+trace reports zeros, a baseline for comparison. Disaggregated topology,
+scaling, tokenization, detokenization, encoder pools, wall-clock pacing,
+Belady eviction, `g3_offload`, `kvcr`, KV connectors and a cluster-shared
+`host_offload` pool are rejected.
+
+`with_session_admission(config)` gates a multi-turn session workload behind
+the fleet's KV capacity; see
+[Session admission](../engine/workers.md#session-admission). Aggregated
+topology and sequential sessions only. The report gains `session_admission`
+counters.
+
 `with_capture_options(ReplayCaptureOptions)` controls capture and canonical
 determinism. Canonical comparison uses the exported schema version, seed and
 exclusion definitions rather than arbitrary JSON key order. The default
