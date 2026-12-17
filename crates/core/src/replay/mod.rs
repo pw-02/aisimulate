@@ -21,6 +21,7 @@ mod error;
 pub(crate) mod event;
 mod evidence;
 mod handoff;
+mod session_admission;
 pub(crate) mod events {
     pub(crate) use crate::replay::event::*;
 }
@@ -183,6 +184,8 @@ pub use report::{
     TraceRequestCounts, TraceThroughputStats, TraceTrajectoryStats,
 };
 pub use scaling::{NoScaling, ReplayScalingDecision, ReplayScalingPolicy, ReplayScalingSnapshot};
+pub(crate) use session_admission::SessionGate;
+pub use session_admission::{SessionAdmissionConfig, SessionAdmissionStats, SessionReserve};
 pub use traffic::{BuiltTraffic, TrafficBuildOptions, TrafficSpec, build_traffic};
 #[cfg(test)]
 mod snapshot_tests;

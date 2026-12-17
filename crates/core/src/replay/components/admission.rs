@@ -429,6 +429,34 @@ impl<Metadata: ReplayAdmissionMetadata> AdmissionQueue<Metadata> {
         self.mode
     }
 
+    /// Gate a sequential session workload behind a KV budget.
+    pub(crate) fn enable_session_admission(
+        &mut self,
+        config: crate::replay::SessionAdmissionConfig,
+    ) -> Result<()> {
+        match &mut self.source {
+            AdmissionSource::Workload { driver, .. } => driver.enable_session_admission(config),
+            _ => anyhow::bail!("session admission requires a session workload"),
+        }
+    }
+
+    /// Returns whether held sessions became ready.
+    pub(crate) fn set_session_kv_capacity(&mut self, tokens: usize, now_ms: f64) -> bool {
+        match &mut self.source {
+            AdmissionSource::Workload { driver, .. } => {
+                driver.set_session_kv_capacity(tokens, now_ms)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn session_admission_stats(&self) -> Option<crate::replay::SessionAdmissionStats> {
+        match &self.source {
+            AdmissionSource::Workload { driver, .. } => driver.session_admission_stats(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_external(&self) -> bool {
         matches!(self.source, AdmissionSource::External(_))
     }

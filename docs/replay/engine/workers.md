@@ -62,6 +62,7 @@ engine:
 | `workers.decode.scheduler.load_balance_method` | `round_robin` | predict only | SGLang PD decode only (`--load-balance-method`). `total_tokens` places a request on the attention-DP rank with the smallest scheduler token budget; `round_robin` takes ranks in turn. |
 | `workers.aggregated.scheduler.load_balance_method` | `round_robin` | predict only | `round_robin`, `total_tokens`, or `trtllm_adp` (`backend: trtllm` only). `trtllm_adp` places a request on the attention-DP rank TensorRT-LLM's default attention-DP router picks. See [TensorRT-LLM attention-DP routing](#trtllm-adp-routing). |
 | `workers.<role>.scheduler.session_affinity` | `false` | predict and fixed in recommend | Keep each session on its first worker and attention-DP rank. See [Session affinity](#session-affinity). |
+| `workers.aggregated.scheduler.session_admission` | Unset | predict only | `{kv_fraction, reserve}`. Aggregated workers with multi-turn session traffic (`synthetic-session` or a session trace), not agentic plays. Admits a session only when its KV need fits the fleet's KV budget next to the sessions already admitted. See [Session admission](#session-admission). |
 | `workers.<role>.scheduler.async_scheduling` | vLLM: on except with ngram drafts or MTP + G2 without a recurrent state cache. TensorRT-LLM: on for aggregated and decode workers, off for prefill workers. | predict only | Boolean for [vLLM async scheduling](#vllm-async-scheduling) and [TensorRT-LLM overlap scheduling](#tensorrt-llm-overlap-scheduler). |
 | `workers.aggregated.scheduler.launch` | Unset | predict only | vLLM only, with async scheduling, on one-GPU workers (`tensor`, `pipeline`, `attention_data` and `prefill_context` of 1) and `--stack engine`. `{decode_ms, piecewise_ms, eager_ms, max_cudagraph_capture_size, eager_queue_fraction}`: CPU launch costs measured on the deployment. Outputs leave once the next pass is launched, and an arrival joins the first pass decided after it. With an `offloading_v0_32` or `simple_cpu_v0_32` CPU tier, a finished load waits for vLLM Model Runner V2 to check the connector; V1 CPU-tier timing is not covered. See [CPU-tier loads](#vllm-cpu-tier-loads) and [vLLM pass launch](#vllm-pass-launch). |
 | `workers.{aggregated,prefill}.host_loop` | `false` | fixed | SGLang only; `aggregated` in aggregated mode, `prefill` in disaggregated mode. Each pass is one overlap-scheduler iteration. Implied by `frontend` and `host_profile`. See [SGLang host loop, frontend and vision](#sglang-host-loop-frontend-and-vision). |
@@ -224,6 +225,33 @@ ranks that already exist. It does not look at what each cache holds, and it
 adds no cache capacity: sessions pinned to one rank can still evict each other
 when their prompts exceed that rank's G1, which a
 [host tier](kv-cache.md#agentic-g2) relieves.
+
+<a id="session-admission"></a>
+
+When the KV caches cannot hold every live conversation, prefixes are evicted
+and recomputed on every turn. `scheduler.session_admission` admits a new
+session only when its estimated KV need fits in the fleet's budget next to the
+sessions already admitted. The budget is `kv_fraction` (default `1`) times the
+fleet's KV capacity, blocks times block size summed over workers and
+attention-DP ranks. A session keeps its reservation between turns, while it
+waits on a tool and also when its prefix has been evicted.
+
+| `reserve` | A session reserves | When a turn does not fit |
+| --- | --- | --- |
+| `current` (default) | The context of the turn about to run, input plus output. The reservation grows every turn. | The session is parked: it gives its reservation back and its turn waits. |
+| `peak` | Its largest context, at its first turn. | Never parks. |
+
+Held sessions wait in order. Parked sessions are readmitted before new ones.
+A turn that waits keeps its arrival time, so the wait shows in its time to
+first token. A session larger than the whole budget runs once nothing else is
+reserved. The budget is one pool for the fleet: it does not check that the
+session's pinned worker has room. With a worker availability trace the
+budget follows the workers that are not draining; sessions already admitted
+are not evicted when it shrinks.
+
+The report gains `session_admission` counters: admitted and delayed sessions,
+parks, the time new and parked sessions waited, the largest reservation, and
+the smallest and largest budget.
 
 On the `engine` stack, requests are placed round-robin across workers and then
 across the ranks of each worker by default. With

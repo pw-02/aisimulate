@@ -43,6 +43,9 @@ pub struct ReplayReport {
     /// Fleet changes and their cost, present only for a run given a worker
     /// availability trace.
     pub worker_availability: Option<super::availability::WorkerAvailabilityStats>,
+    /// Session admission counters, present only for a run with session
+    /// admission.
+    pub session_admission: Option<super::session_admission::SessionAdmissionStats>,
     pub kv_eviction_policy: crate::engine::KvEvictionPolicy,
     /// Versioned forecast contract, present only for a lookahead eviction policy.
     pub kv_eviction_assumption: Option<&'static str>,
@@ -502,6 +505,9 @@ impl Serialize for ReplayReport {
         }
         if let Some(stats) = &self.worker_availability {
             map.serialize_entry("worker_availability", stats)?;
+        }
+        if let Some(stats) = &self.session_admission {
+            map.serialize_entry("session_admission", stats)?;
         }
         map.serialize_entry("kv_eviction_policy", &self.kv_eviction_policy)?;
         if let Some(assumption) = self.kv_eviction_assumption {
@@ -2226,6 +2232,7 @@ impl TraceCollector {
             telemetry: None,
             kv_eviction_policy: crate::engine::KvEvictionPolicy::Lru,
             worker_availability: None,
+            session_admission: None,
             kv_eviction_assumption: None,
             committed_prefill_tokens: self.committed_prefill_tokens,
             g3_offload: self

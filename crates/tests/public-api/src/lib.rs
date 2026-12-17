@@ -1680,6 +1680,7 @@ pub fn rebuild_replay_report_literals(
         ReplayReport {
             telemetry: report.telemetry,
             worker_availability: report.worker_availability,
+            session_admission: report.session_admission,
             kv_eviction_policy: report.kv_eviction_policy,
             kv_eviction_assumption: report.kv_eviction_assumption,
             committed_prefill_tokens: report.committed_prefill_tokens,

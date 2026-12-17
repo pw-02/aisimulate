@@ -198,6 +198,12 @@ scaling, tokenization, detokenization, encoder pools, wall-clock pacing,
 Belady eviction, `g3_offload`, `kvcr`, KV connectors and a cluster-shared
 `host_offload` pool are rejected.
 
+`with_session_admission(config)` gates a multi-turn session workload behind
+the fleet's KV capacity; see
+[Session admission](../engine/workers.md#session-admission). Aggregated
+topology and sequential sessions only. The report gains `session_admission`
+counters.
+
 `with_capture_options(ReplayCaptureOptions)` controls capture and canonical
 determinism. Canonical comparison uses the exported schema version, seed and
 exclusion definitions rather than arbitrary JSON key order. The default

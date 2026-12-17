@@ -55,9 +55,10 @@ use super::components::EncoderPool;
 use super::spec::EncoderSpec;
 use crate::engine::TimingModel;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct AggRuntimeStats {
     pub(crate) availability: WorkerAvailabilityStats,
+    pub(crate) session_admission: Option<crate::replay::SessionAdmissionStats>,
     #[cfg(test)]
     semantic_drain_count: usize,
 }
@@ -86,6 +87,8 @@ where
     events: BinaryHeap<SimulationEvent<Observation::Batch>>,
     /// Fleet changes from a worker availability trace, in time order.
     worker_events: VecDeque<WorkerAvailabilityEvent>,
+    /// KV tokens one worker contributes to the session admission budget.
+    session_kv_tokens_per_worker: Option<usize>,
     recovery: WorkerRecoveryPolicy,
     /// Each live request's prompt as it arrived, kept to restart it after a
     /// reclaim. Filled only under [`WorkerRecoveryMode::Restart`].
@@ -176,6 +179,7 @@ where
             evidence: ReplayEvidenceCollector::default(),
             events: BinaryHeap::new(),
             worker_events: VecDeque::new(),
+            session_kv_tokens_per_worker: None,
             recovery: WorkerRecoveryPolicy::default(),
             restart_payloads: FxHashMap::default(),
             restarts: FxHashMap::default(),
@@ -211,6 +215,28 @@ where
         self.worker_events = events.into();
         self.recovery = recovery;
         self
+    }
+
+    /// Hold session turns behind a KV budget of `kv_tokens_per_worker` times
+    /// the workers not draining.
+    pub(crate) fn with_session_admission(
+        mut self,
+        config: crate::replay::SessionAdmissionConfig,
+        kv_tokens_per_worker: usize,
+    ) -> anyhow::Result<Self> {
+        self.admission.enable_session_admission(config)?;
+        self.session_kv_tokens_per_worker = Some(kv_tokens_per_worker);
+        Ok(self)
+    }
+
+    /// Track the fleet's KV capacity for session admission.
+    fn update_session_kv_capacity(&mut self) -> bool {
+        let Some(per_worker) = self.session_kv_tokens_per_worker else {
+            return false;
+        };
+        let capacity = per_worker.saturating_mul(self.engine.non_draining_group_count());
+        self.admission
+            .set_session_kv_capacity(capacity, self.now_ms)
     }
 
     pub(crate) fn with_sla_thresholds(mut self, sla: crate::replay::SlaThresholds) -> Self {
@@ -1538,6 +1564,7 @@ where
             // Fleet changes come first, so that nothing is placed at this
             // timestamp on a worker that is reclaimed at it.
             let mut changed = self.apply_worker_availability_events()?;
+            changed |= self.update_session_kv_capacity();
             // Settle idle deadlines first: a completion below may release a
             // queued placement and submit it to that same idle worker.
             changed |= self.settle_internal_work(&mut consecutive_internal_steps)?;
@@ -2425,6 +2452,7 @@ where
         if let Some(identity) = self.admission.agentic_graph_identity() {
             self.collector.set_agentic_graph(identity);
         }
+        self.stats.session_admission = self.admission.session_admission_stats();
         self.collector.g3_offload = self.engine.g3_stats();
         self.collector.kvcr = self.engine.kvcr_stats();
         self.collector.g2_domains = self.engine.g2_domains();

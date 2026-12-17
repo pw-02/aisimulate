@@ -391,6 +391,7 @@ pub struct Replayer<C = RoundRobinComposition> {
     /// Set by [`Self::with_worker_availability`], even for an empty trace,
     /// so that a baseline run reports zero counters.
     worker_availability: Option<(Vec<WorkerAvailabilityEvent>, WorkerRecoveryPolicy)>,
+    session_admission: Option<crate::replay::SessionAdmissionConfig>,
 }
 
 impl Replayer<RoundRobinComposition> {
@@ -446,6 +447,7 @@ impl<C: ReplayComposition> Replayer<C> {
             max_source_steps_per_instant: DEFAULT_MAX_SOURCE_STEPS_PER_INSTANT,
             wall_clock: false,
             worker_availability: None,
+            session_admission: None,
         })
     }
 
@@ -476,6 +478,24 @@ impl<C: ReplayComposition> Replayer<C> {
         validate_availability_events(&events)
             .map_err(|error| ReplayError::InvalidSpec(format!("{error:#}")))?;
         self.worker_availability = Some((events, recovery));
+        Ok(self)
+    }
+
+    /// Admit each session of a multi-turn workload only when its estimated
+    /// KV need fits in the fleet's KV capacity next to the sessions already
+    /// admitted, and park sessions whose next turn no longer fits. See
+    /// [`crate::replay::SessionAdmissionConfig`]. Aggregated replay of
+    /// sequential sessions (synthetic sessions and session traces) only.
+    ///
+    /// The report then carries `session_admission` counters.
+    pub fn with_session_admission(
+        mut self,
+        config: crate::replay::SessionAdmissionConfig,
+    ) -> ReplayResult<Self> {
+        config
+            .validate()
+            .map_err(|error| ReplayError::InvalidSpec(format!("{error:#}")))?;
+        self.session_admission = Some(config);
         Ok(self)
     }
 
@@ -857,6 +877,15 @@ impl<C: ReplayComposition> Replayer<C> {
             )?;
         }
         let mut availability_stats = None;
+        let mut session_admission_stats = None;
+        let session_admission = self.session_admission.take();
+        if session_admission.is_some()
+            && !matches!(self.spec.topology, ReplayTopology::Aggregated { .. })
+        {
+            return Err(ReplayError::InvalidSpec(
+                "session admission supports aggregated topology only".to_string(),
+            ));
+        }
         let collector = match &self.spec.topology {
             ReplayTopology::Aggregated { workers } => {
                 let mut role_factory = self.factory.role_factory(
@@ -868,6 +897,7 @@ impl<C: ReplayComposition> Replayer<C> {
                 if let Some(oracle) = belady_oracle {
                     role_factory = role_factory.with_belady_oracle(oracle);
                 }
+                let worker_dp_size = role_factory.dp_size();
                 let startup_time_ms = positive_delay(workers.startup_delay_ms);
                 if artifact_sink.is_some()
                     && (workers.initial_workers != 1
@@ -917,6 +947,17 @@ impl<C: ReplayComposition> Replayer<C> {
                 .with_tokenization(tokenization)
                 .with_detokenization(detokenization)
                 .with_wall_clock(self.wall_clock);
+                if let Some(config) = session_admission {
+                    // One worker's KV: blocks × block size on every attention-DP rank.
+                    let rank = &engine_config.rank;
+                    let per_worker = rank
+                        .num_gpu_blocks
+                        .saturating_mul(rank.block_size)
+                        .saturating_mul(worker_dp_size.max(1) as usize);
+                    runtime = runtime
+                        .with_session_admission(config, per_worker)
+                        .map_err(|error| ReplayError::InvalidSpec(format!("{error:#}")))?;
+                }
                 let availability_enabled = worker_availability.is_some();
                 if let Some((events, recovery)) = worker_availability {
                     runtime = runtime.with_worker_availability(events, recovery);
@@ -942,6 +983,7 @@ impl<C: ReplayComposition> Replayer<C> {
                 if availability_enabled {
                     availability_stats = Some(stats.availability);
                 }
+                session_admission_stats = stats.session_admission;
                 collector
             }
             ReplayTopology::Disaggregated {
@@ -1032,6 +1074,7 @@ impl<C: ReplayComposition> Replayer<C> {
             report.telemetry = Some(capture.finish(&mut report, retain_per_request));
         }
         report.worker_availability = availability_stats;
+        report.session_admission = session_admission_stats;
         report.kv_eviction_policy = engine_config.kv_eviction_policy;
         report.kv_eviction_assumption = (engine_config.kv_eviction_policy
             == KvEvictionPolicy::Belady)
@@ -1688,6 +1731,167 @@ mod generated_replay_tests {
         .unwrap()
         .into_json_line()
         .unwrap()
+    }
+
+    mod session_admission {
+        use super::*;
+        use crate::replay::{
+            ReplayTerminalStatus, SessionAdmissionConfig, SessionReserve, TrafficBuildOptions,
+            TrafficSpec, WorkerAvailabilityAction, WorkerAvailabilityEvent, WorkerRecoveryMode,
+            WorkerRecoveryPolicy, build_traffic,
+        };
+
+        const BLOCK: usize = 16;
+
+        /// Twelve sessions of four turns, 64 new input and 16 output tokens
+        /// per turn, arriving 10 ms apart on two workers with 64 KV blocks
+        /// (1,024 tokens) each. A session reaches 320 tokens, so the fleet
+        /// holds six sessions at their peak.
+        fn replay(
+            admission: Option<SessionAdmissionConfig>,
+            events: Vec<WorkerAvailabilityEvent>,
+        ) -> ReplayResult<ReplayReport> {
+            let traffic: TrafficSpec = serde_json::from_value(serde_json::json!({
+                "source_type": "synthetic-session",
+                "load_type": "constant_rate",
+                "request_rate": 100.0,
+                "isl": 64,
+                "osl": 16,
+                "request_count": 12,
+                "turns_per_session": 4,
+                "inter_turn_delay_ms": 5.0,
+            }))
+            .unwrap();
+            let built = build_traffic(traffic, &TrafficBuildOptions::new(BLOCK)).unwrap();
+            let mut rank = EngineConfig::for_backend(Backend::Vllm);
+            rank.block_size = BLOCK;
+            rank.num_gpu_blocks = 64;
+            rank.max_num_seqs = 8;
+            rank.max_num_batched_tokens = 512;
+            rank.enable_prefix_caching = true;
+            rank.timing_model = TimingModelConfig::Fixed {
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            };
+            let mut spec: ReplaySpec = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "topology": {"kind": "aggregated", "workers": {"initial_workers": 2, "startup_delay_ms": 0.0}},
+                "engine": serde_json::to_value(ReplayEngineConfig { rank, ..Default::default() }).unwrap(),
+                "adapters": {"placement": {"provider": "round_robin", "config": {"session_affinity": true}}},
+                "requests": [],
+            }))
+            .unwrap();
+            spec.max_in_flight = built.max_in_flight;
+            spec.record_per_request = true;
+            let mut replayer = Replayer::new(spec, ReplayEngineFactory::new())?
+                .with_runtime_input(built.input)
+                .with_worker_availability(
+                    events,
+                    WorkerRecoveryPolicy {
+                        mode: WorkerRecoveryMode::Restart,
+                        max_restarts: 3,
+                    },
+                )?;
+            if let Some(config) = admission {
+                replayer = replayer.with_session_admission(config)?;
+            }
+            replayer.run()
+        }
+
+        fn config(reserve: SessionReserve) -> SessionAdmissionConfig {
+            SessionAdmissionConfig {
+                kv_fraction: 1.0,
+                reserve,
+            }
+        }
+
+        fn completed(report: &ReplayReport) -> usize {
+            report
+                .per_request
+                .iter()
+                .filter(|record| record.terminal_status == ReplayTerminalStatus::Completed)
+                .count()
+        }
+
+        #[test]
+        fn without_admission_the_report_has_no_counters() {
+            let report = replay(None, Vec::new()).unwrap();
+            assert!(report.session_admission.is_none());
+            assert_eq!(completed(&report), 48);
+        }
+
+        #[test]
+        fn peak_admission_keeps_reservations_within_the_budget() {
+            let report = replay(Some(config(SessionReserve::Peak)), Vec::new()).unwrap();
+            assert_eq!(completed(&report), 48);
+            let stats = report.session_admission.unwrap();
+            assert_eq!(stats.admitted_sessions, 12);
+            assert_eq!(stats.max_budget_tokens, 2048);
+            assert!(stats.peak_reserved_tokens <= 2048, "{stats:?}");
+            assert!(stats.delayed_sessions > 0, "{stats:?}");
+            assert_eq!(stats.parks, 0);
+        }
+
+        #[test]
+        fn current_admission_parks_and_finishes_every_session() {
+            let tight = SessionAdmissionConfig {
+                kv_fraction: 0.4,
+                reserve: SessionReserve::Current,
+            };
+            let report = replay(Some(tight), Vec::new()).unwrap();
+            assert_eq!(completed(&report), 48);
+            let stats = report.session_admission.unwrap();
+            assert!(stats.parks > 0, "{stats:?}");
+            assert!(
+                stats.peak_reserved_tokens <= stats.max_budget_tokens,
+                "{stats:?}"
+            );
+        }
+
+        #[test]
+        fn a_held_turn_keeps_its_arrival_time() {
+            let report = replay(Some(config(SessionReserve::Peak)), Vec::new()).unwrap();
+            // Session arrivals are 10 ms apart; a delayed first turn reports
+            // its wait in its latency rather than moving its arrival.
+            let first = |session: &str| {
+                report
+                    .per_request
+                    .iter()
+                    .find(|r| r.session_id.as_deref() == Some(session) && r.turn_index == Some(0))
+                    .unwrap()
+                    .arrival_time_ms
+            };
+            assert_eq!(first("session_11"), 110.0);
+        }
+
+        #[test]
+        fn a_reclaim_shrinks_the_budget() {
+            let reclaim = vec![WorkerAvailabilityEvent {
+                time_ms: 20.0,
+                change: WorkerAvailabilityAction::Reclaim {
+                    worker_ids: vec![1],
+                },
+            }];
+            let report = replay(Some(config(SessionReserve::Peak)), reclaim).unwrap();
+            assert_eq!(completed(&report), 48);
+            let stats = report.session_admission.unwrap();
+            assert_eq!(
+                (stats.min_budget_tokens, stats.max_budget_tokens),
+                (1024, 2048)
+            );
+        }
+
+        #[test]
+        fn disaggregated_replay_is_refused() {
+            let input = spec(Backend::Vllm, true, 1, false);
+            let error = Replayer::new(input, ReplayEngineFactory::new())
+                .unwrap()
+                .with_session_admission(config(SessionReserve::Current))
+                .unwrap()
+                .run()
+                .unwrap_err();
+            assert!(error.to_string().contains("aggregated"), "{error}");
+        }
     }
 
     mod worker_availability {

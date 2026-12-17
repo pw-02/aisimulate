@@ -41,6 +41,7 @@ use super::{
 use crate::engine::ImageSpec;
 use crate::engine::belady::{SequenceHash, input_sequence_hashes};
 use crate::replay::ReplayTerminalStatus;
+use crate::replay::SessionGate;
 use crate::replay::protocol::{
     AgenticRuntimeIdentity, DirectRequest, ReplayPromptTokenSource, ReplayRequestContext,
 };
@@ -955,9 +956,84 @@ pub struct WorkloadDriver {
     in_flight: FxHashMap<Uuid, InFlightTurn>,
     agentic_settling: FxHashMap<Uuid, usize>,
     ready_sessions: BinaryHeap<ReadySession>,
+    session_gate: Option<SessionGate>,
 }
 
 impl WorkloadDriver {
+    /// Hold each session's turns behind a KV budget; see
+    /// [`crate::replay::SessionAdmissionConfig`]. Sequential sessions only.
+    /// The budget is unset, and every session admitted, until
+    /// [`Self::set_session_kv_capacity`] is called.
+    pub(crate) fn enable_session_admission(
+        &mut self,
+        config: crate::replay::SessionAdmissionConfig,
+    ) -> Result<()> {
+        config.validate()?;
+        if !self.policy.schedules_sequential_turns()
+            || self.agentic_preparation.is_some()
+            || self.agentic_profile.is_some()
+        {
+            bail!("session admission supports sequential session workloads, not agentic plays");
+        }
+        if !self.in_flight.is_empty() {
+            bail!("session admission must be enabled before dispatch");
+        }
+        let delta = self.prompt_mode == PromptMode::DeltaCumulative;
+        let contexts = self
+            .sessions
+            .iter()
+            .map(|session| {
+                let mut history = 0usize;
+                session
+                    .turns
+                    .iter()
+                    .map(|turn| {
+                        let turn_tokens =
+                            turn.prompt_tokens.input_length() + turn.max_output_tokens;
+                        if delta {
+                            history += turn_tokens;
+                            history
+                        } else {
+                            turn_tokens
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        self.session_gate = Some(SessionGate::new(config, contexts));
+        Ok(())
+    }
+
+    /// The fleet's KV capacity changed. Held sessions that now fit become
+    /// ready, keeping their original ready time.
+    pub(crate) fn set_session_kv_capacity(&mut self, tokens: usize, now_ms: f64) -> bool {
+        let Some(gate) = &mut self.session_gate else {
+            return false;
+        };
+        let released = gate.set_capacity(tokens, now_ms);
+        self.requeue_released_sessions(released)
+    }
+
+    pub(crate) fn session_admission_stats(&self) -> Option<crate::replay::SessionAdmissionStats> {
+        self.session_gate.as_ref().map(SessionGate::stats)
+    }
+
+    fn requeue_released_sessions(&mut self, released: Vec<usize>) -> bool {
+        let any = !released.is_empty();
+        for session_index in released {
+            let session = &self.sessions[session_index];
+            let ready_at_ms = session
+                .next_ready_at_ms
+                .expect("a held session waits on a turn with a ready time");
+            self.ready_sessions.push(ReadySession {
+                ready_at_ms,
+                session_index,
+                turn_index: session.next_turn_index,
+            });
+        }
+        any
+    }
+
     /// Opt in before dispatch. Corpus data remains immutable while each lane
     /// gets fresh identities on every reuse.
     pub fn enable_agentic_profile(&mut self, options: AgenticProfileOptions) -> Result<()> {
@@ -2341,6 +2417,7 @@ impl WorkloadDriver {
             in_flight: FxHashMap::default(),
             agentic_settling: FxHashMap::default(),
             ready_sessions,
+            session_gate: None,
         })
     }
 
@@ -2699,6 +2776,7 @@ impl WorkloadDriver {
             in_flight: FxHashMap::default(),
             agentic_settling: FxHashMap::default(),
             ready_sessions,
+            session_gate: None,
         })
     }
 
@@ -2825,6 +2903,7 @@ impl WorkloadDriver {
             in_flight: FxHashMap::default(),
             agentic_settling: FxHashMap::default(),
             ready_sessions,
+            session_gate: None,
         };
         if let SchedulingPolicy::Concurrency(state) = &mut driver.policy {
             state.activate_pending(&mut driver.sessions, &mut driver.ready_sessions, 0.0);
@@ -3048,6 +3127,16 @@ impl WorkloadDriver {
             else {
                 continue;
             };
+            if let Some(gate) = &mut self.session_gate
+                && !gate.admit(session_index, turn_index, now_ms)
+            {
+                // Held by the gate, which hands it back once capacity frees.
+                // A park releases this session's reservation and may admit
+                // others at once.
+                let released = gate.release_after_park(now_ms);
+                self.requeue_released_sessions(released);
+                continue;
+            }
             let request_uuid = self.request_uuid(session_index, turn_index);
             let agentic_identity = match &self.policy {
                 SchedulingPolicy::Agentic(state) => Some(state.identities[session_index].clone()),
@@ -3701,6 +3790,12 @@ impl WorkloadDriver {
     }
 
     fn apply_resolution(&mut self, resolution: TurnResolution, now_ms: f64) {
+        if resolution.session_ended
+            && let Some(gate) = &mut self.session_gate
+        {
+            let released = gate.on_session_end(resolution.session_index, now_ms);
+            self.requeue_released_sessions(released);
+        }
         match &mut self.policy {
             SchedulingPolicy::Trace => {}
             SchedulingPolicy::Concurrency(state) => {
